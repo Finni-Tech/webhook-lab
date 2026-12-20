@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WebhookLab</title>
+  <style>
+    :root { color-scheme: dark; --bg:#090d14; --panel:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+    header { padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+    .brand { font-weight: 700; font-size: 1.1rem; letter-spacing: -0.02em; }
+    .url-bar { display: flex; gap: 8px; align-items: center; flex: 1; max-width: 680px; }
+    input, button { font: inherit; border-radius: 8px; border: 1px solid var(--border); background: #0b1220; color: var(--text); padding: 8px 12px; }
+    input { width: 100%; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.85rem; }
+    button { cursor: pointer; background: #1e293b; white-space: nowrap; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0284c7; font-weight: 600; }
+    main { flex: 1; display: grid; grid-template-columns: 320px 1fr; overflow: hidden; }
+    .sidebar { border-right: 1px solid var(--border); overflow-y: auto; background: #0c121e; }
+    .req-item { padding: 12px 14px; border-bottom: 1px solid var(--border); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+    .req-item:hover, .req-item.active { background: #162033; }
+    .req-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .method { font-size: 0.72rem; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: rgba(56,189,248,.15); color: #38bdf8; }
+    .method.POST { background: rgba(34,197,94,.15); color: #4ade80; }
+    .method.DELETE { background: rgba(239,68,68,.15); color: #f87171; }
+    .muted { color: var(--muted); font-size: 0.8rem; }
+    .detail { padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .card h3 { margin: 0 0 10px; font-size: 0.9rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    pre { margin: 0; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.84rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    .replay-row { display: flex; gap: 8px; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: #22c55e; margin-right: 6px; }
+    @media (max-width: 780px) { main { grid-template-columns: 1fr; } .sidebar { max-height: 220px; border-right: none; border-bottom: 1px solid var(--border); } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="status-dot" id="dot"></span>WebhookLab</div>
+    <div class="url-bar">
+      <input id="hookUrl" readonly />
+      <button id="copyBtn">Kopieren</button>
+      <button id="testBtn">Test senden</button>
+      <button class="primary" id="newBtn">Neue URL</button>
+      <button id="clearBtn">Leeren</button>
+    </div>
+  </header>
+  <main>
+    <aside class="sidebar" id="list"></aside>
+    <section class="detail" id="detail">
+      <div class="card">
+        <h3>Bereit</h3>
+        <p class="muted">Sende einen HTTP-Request (GET, POST, PUT, DELETE) an deine Test-URL oben – eingehende Requests erscheinen hier live.</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let currentBin = null;
+    let requests = [];
+    let selectedId = null;
+    let ws = null;
+
+    function getHookUrl(binId) {
+      return `${location.origin}/hook/${binId}`;
+    }
+
+    async function initBin(existingId) {
+      let binId = existingId;
+      if (!binId) {
+        const res = await fetch('/api/bins', { method: 'POST' });
+        const data = await res.json();
+        binId = data.id;
+      }
+      currentBin = binId;
+      history.replaceState(null, '', `?bin=${binId}`);
+      document.getElementById('hookUrl').value = getHookUrl(binId);
+
+      const res = await fetch(`/api/bins/${binId}`);
+      const data = await res.json();
+      requests = data.requests || [];
+      selectedId = requests[0] ? requests[0].id : null;
+      renderList();
+      renderDetail();
+      connectWs(binId);
+    }
+
+    function connectWs(binId) {
+      if (ws) ws.close();
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}/ws?bin=${binId}`);
+      ws.onopen = () => document.getElementById('dot').style.background = '#22c55e';
+      ws.onclose = () => document.getElementById('dot').style.background = '#ef4444';
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'request') {
+          requests.unshift(msg.request);
+          if (!selectedId) selectedId = msg.request.id;
+          renderList();
+          renderDetail();
+        } else if (msg.type === 'cleared') {
+          requests = [];
+          selectedId = null;
+          renderList();
+          renderDetail();
+        }
+      };
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function renderList() {
+      const list = document.getElementById('list');
+      if (!requests.length) {
+        list.innerHTML = '<div class="req-item"><span class="muted">Noch keine Requests empfangen...</span></div>';
+        return;
+      }
+      list.innerHTML = requests.map((r) => `
+        <div class="req-item ${r.id === selectedId ? 'active' : ''}" data-id="${r.id}">
+          <div class="req-top">
+            <span class="method ${escapeHtml(r.method)}">${escapeHtml(r.method)}</span>
+            <span class="muted">${new Date(r.timestamp).toLocaleTimeString()}</span>
+          </div>
+          <div class="muted">${escapeHtml(r.path)} &middot; ${r.sizeBytes} B</div>
+        </div>
+      `).join('');
+      list.querySelectorAll('.req-item[data-id]').forEach((el) => {
+        el.onclick = () => { selectedId = el.dataset.id; renderList(); renderDetail(); };
+      });
+    }
+
+    function renderDetail() {
+      const box = document.getElementById('detail');
+      const r = requests.find((x) => x.id === selectedId);
+      if (!r) {
+        box.innerHTML = '<div class="card"><h3>Kein Request ausgewählt</h3><p class="muted">Warte auf eingehende Webhooks...</p></div>';
+        return;
+      }
+      const formattedBody = r.jsonBody ? JSON.stringify(r.jsonBody, null, 2) : (r.rawBody || '(leerer Body)');
+      box.innerHTML = `
+        <div class="card">
+          <h3>Replay Request</h3>
+          <div class="replay-row">
+            <input id="replayUrl" placeholder="https://example.com/webhook" value="${escapeHtml(getHookUrl(currentBin))}" />
+            <button class="primary" id="replayBtn">Erneut senden</button>
+          </div>
+          <pre id="replayOut" class="muted" style="margin-top:10px;"></pre>
+        </div>
+        <div class="card">
+          <h3>Übersicht</h3>
+          <pre>${escapeHtml(r.method)} ${escapeHtml(r.path)}
+Zeit: ${escapeHtml(r.timestamp)}
+IP: ${escapeHtml(r.ip)}
+Größe: ${r.sizeBytes} Bytes</pre>
+        </div>
+        <div class="card">
+          <h3>Headers</h3>
+          <pre>${escapeHtml(JSON.stringify(r.headers, null, 2))}</pre>
+        </div>
+        <div class="card">
+          <h3>Body ${r.jsonBody ? '(JSON formatiert)' : '(Raw)'}</h3>
+          <pre>${escapeHtml(formattedBody)}</pre>
+        </div>
+      `;
+      document.getElementById('replayBtn').onclick = async () => {
+        const out = document.getElementById('replayOut');
+        out.textContent = 'Sende Replay...';
+        const res = await fetch(`/api/bins/${currentBin}/replay/${r.id}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetUrl: document.getElementById('replayUrl').value })
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+      };
+    }
+
+    document.getElementById('copyBtn').onclick = () => navigator.clipboard.writeText(document.getElementById('hookUrl').value);
+    document.getElementById('newBtn').onclick = () => initBin(null);
+    document.getElementById('clearBtn').onclick = () => fetch(`/api/bins/${currentBin}/requests`, { method: 'DELETE' });
+    document.getElementById('testBtn').onclick = () => fetch(getHookUrl(currentBin), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Demo-Event': 'ping' },
+      body: JSON.stringify({ event: 'test.ping', ok: true, time: new Date().toISOString() })
+    });
+
+    const params = new URLSearchParams(location.search);
+    initBin(params.get('bin'));
+  </script>
+</body>
+</html>
